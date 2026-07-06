@@ -74,6 +74,9 @@ Note the asymmetry: `rate_song()` in the same file performs a very similar upser
 - **Consistent "raise `ValueError` → 404/400" contract** between services and routes is the app's only error-handling convention — there's no custom exception hierarchy, and every route hand-rolls the same `try/except ValueError` block.
 - **Tests double as bug documentation.** Rather than just asserting correct behavior, the test suite's docstrings/comments explicitly describe the wrong behavior a bug produces (e.g. "Bug causes this to return 4", "bug causes it to be 3"), and `seed_data.py`'s listening-event timestamps are deliberately split into "recent" vs. "older" buckets to exercise the exact recency boundary in `feed_service`. The tests were clearly written as regression checks for the five issues tracked in `README.md` before those issues were fixed.
 
+## AI usage
+I used claude sonnet to help me to understand the codebase and to explain the function specifics.
+
 ## Root Cause Analysis
 
 ### Issue #1 — "My listening streak keeps resetting" (`streak_service.py`)
