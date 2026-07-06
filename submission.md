@@ -89,3 +89,40 @@ In the `elif` branch that's supposed to handle "listened on a consecutive day �
 
 **My fix and side-effect check**
 Fix (to be applied by hand, not by me, per the earlier instruction not to edit code files directly): remove the `and today.weekday() != 6` clause so the branch reads `elif days_since_last == 1:` — leaving `days_since_last == 1` as the sole, sufficient condition for incrementing, matching the docstring exactly. After making that change, re-run the full `test_streaks.py` file (not just the Sunday test) to confirm: same-day dedup, first-ever-listen, consecutive-day increment, and skipped-day reset all still pass, since the edit only removes a condition from one branch and doesn't touch the other branches or the `days_since_last` calculation itself. Also worth re-checking `get_streak()` and the `/users/<user_id>/streak` route afterward — they only read `listening_streak` back, so they don't need code changes, but they're the visible surface a user would use to confirm the fix end-to-end via the API.
+
+### Issue #3 — "The same song keeps showing up twice in search" (`search_service.py`)
+
+**How I reproduced it**
+Started the same way as Issue #1: ran the pinned suite, `pytest tests/test_search.py -v`. All 5 tests passed, including `test_search_no_duplicates_multi_tag_song`, whose comment explicitly says "bug causes it to be 3" — so the test that was supposed to catch this bug wasn't catching it. Rather than conclude "no bug," I reproduced the exact fixture scenario manually (a song with 3 tags, searched by title) at two levels: through `search_songs()` directly (1 result, no duplicates — matching the passing test), and by compiling `search_songs()`'s exact SQL statement and executing it directly against the DB connection, bypassing SQLAlchemy's ORM entity hydration entirely. That second, lower-level check returned **3 identical raw rows** for the one 3-tagged song. So the duplication is genuinely happening at the SQL layer — it's just not reaching the JSON response. I also checked whether a 5-tag song or a fresh session (`db.session.expunge_all()` + `close()` before querying, to rule out identity-map caching from the setup step) changed anything — they didn't; still 1 result every time at the ORM/output layer, 1-row-per-tag every time at the raw-SQL layer.
+
+**How I found the root cause**
+The only file involved is `services/search_service.py`, specifically the query in `search_songs()`:
+```python
+db.session.query(Song)
+    .outerjoin(song_tags, Song.id == song_tags.c.song_id)
+    .filter(db.or_(Song.title.ilike(...), Song.artist.ilike(...)))
+```
+Once I had proof the join fans out rows at the SQL level (3 rows for 3 tags) but the ORM collapses them before they reach `to_dict()`, the key question became "why does the ORM collapse them, and is that intentional?" I confirmed that SQLAlchemy's `Query(Entity).all()` automatically de-duplicates hydrated rows by primary key whenever the query selects full mapped entities — this is a general library behavior, not something this code arranges or even mentions. That told me the join's row-multiplication was never actually *handled* by this code; it's silently absorbed by an ORM implementation detail one layer up. From there I checked what the join is actually *for*: the `WHERE` clause only ever references `Song.title`/`Song.artist`, never `song_tags`, and no column from `song_tags` is selected or read anywhere afterward — tags are populated separately in `to_dict()` via `song.tags`, a distinct `lazy="subquery"` relationship on `Song`. That's the moment I was confident the join wasn't a slightly-wrong filter (e.g. wrong join key) but was simply unnecessary — it contributes nothing to the query except the row fan-out.
+
+I also tested and ruled out the tempting fix of swapping `.outerjoin()` for `.join()` (inner join): on a song with zero tags, that dropped it from the results entirely (`INNER JOIN results: ['Crown Heights Anthem']` vs. `OUTER JOIN results: ['Midnight Drive', 'Crown Heights Anthem']`), which would have broken `test_search_no_duplicates_no_tag_song`. Inner vs. outer only changes what happens when there are zero matching `song_tags` rows (drop vs. keep-with-NULLs); it does nothing about the *multiple*-match case, which is what actually causes fan-out. That ruled out "wrong join type" as the root cause and confirmed it further down to "this join shouldn't be here at all."
+
+**The root cause**
+`search_songs()` joins `Song` to the `song_tags` association table via `Song.id == song_tags.c.song_id`, but the join key is on the "many" side of a one-to-many relationship (one song can have many `song_tags` rows). A `LEFT OUTER JOIN` against the many side produces one result row per matching row — so a song with N tags genuinely produces N rows at the SQL level, confirmed by executing the compiled statement directly (3 identical rows for a 3-tag song). Nothing in the query needs this join: the `WHERE` clause filters only on `Song.title`/`Song.artist`, and no `song_tags` column is ever selected or consumed — tags are loaded independently via the `song.tags` relationship inside `to_dict()`. The only reason this fan-out isn't currently visible in the API response is that SQLAlchemy's ORM happens to de-duplicate fully-hydrated entity results by primary key during `Query.all()` — an incidental library behavior the code doesn't rely on intentionally or defensively (no `.distinct()`, no comment explaining it). So the precise defect is: **an unnecessary join on the many side of a one-to-many relationship, included for no filtering or selection purpose, that produces one duplicate row per associated tag** — currently masked, not fixed, by ORM entity uniquing.
+
+**My fix and side-effect check**
+Fix (to be applied by hand): delete the `.outerjoin(song_tags, Song.id == song_tags.c.song_id)` line entirely, leaving:
+```python
+def search_songs(query: str) -> list[dict]:
+    results = (
+        db.session.query(Song)
+        .filter(
+            db.or_(
+                Song.title.ilike(f"%{query}%"),
+                Song.artist.ilike(f"%{query}%"),
+            )
+        )
+        .all()
+    )
+    return [song.to_dict() for song in results]
+```
+This removes the row fan-out at its source instead of continuing to depend on the ORM to paper over it, so correctness no longer hinges on an undocumented library behavior. I verified this against all three tag-count cases before recommending it: a 0-tag song, a 1-tag song, and a 3-tag song each returned exactly 1 result with the correct `tags` list (`[]`, `['rap']`, `['rap', 'hip-hop', 'boom bap']`). Side effects checked: `to_dict()`'s tag serialization is untouched since it reads `song.tags` (the separate relationship), not anything from this query's join, so tag data in the response is unaffected; `get_song()` in the same file doesn't use this query at all; and the route (`routes/songs.py`'s `/songs/search`) only calls `search_songs()` and reshapes the list into JSON, so no route change is needed. After applying the edit, re-run `pytest tests/test_search.py -v` to confirm all 5 tests still pass — this time because the query is structurally incapable of duplicating, not because the ORM happens to hide it.
