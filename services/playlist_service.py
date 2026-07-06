@@ -4,12 +4,15 @@ services/playlist_service.py — Mixtape
 Handles playlist creation and retrieval logic.
 """
 
-from app import db
-from models import Playlist, Song, User, playlist_entries
 from sqlalchemy import asc
 
+from app import db
+from models import Playlist, Song, User, playlist_entries
 
-def create_playlist(name: str, created_by_user_id: str, is_collaborative: bool = True) -> Playlist:
+
+def create_playlist(
+    name: str, created_by_user_id: str, is_collaborative: bool = True
+) -> Playlist:
     """
     Create a new playlist.
 
@@ -63,7 +66,7 @@ def get_playlist_songs(playlist_id: str) -> list[dict]:
         .all()
     )
 
-    return [song.to_dict() for song in songs[:-1]]
+    return [song.to_dict() for song in songs]
 
 
 def get_playlist(playlist_id: str) -> dict:
